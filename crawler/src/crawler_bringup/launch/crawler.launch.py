@@ -38,6 +38,15 @@ def generate_launch_description():
             parameters=[config],
         ),
 
+        # Rear-facing docking camera (camera_ros 0.5.0, system libcamera).
+        Node(
+            package="camera_ros",
+            executable="camera_node",
+            name="crawler_dockcam",
+            output="screen",
+            parameters=[{"frame_id": "dockcam_optical_frame"}],
+        ),
+
         # Crawler Safety
         # from crawler safety package
         Node(
@@ -91,7 +100,6 @@ def generate_launch_description():
         ),
         
         # Crawler Static Transforms
-        # Crawler Static Transforms
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
@@ -138,6 +146,34 @@ def generate_launch_description():
             ]
         ),
         
+        # Provisional docking camera pose relative to base_link (not the floor).
+        # TODO: measure the lens optical center and mounting angles accurately.
+        # Check this extrinsic calibration first if AprilTag/Nav2 docking is inaccurate.
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='base_link_to_dockcam_link_tf',
+            arguments=[
+                '--x', '-0.200', '--y', '0.0', '--z', '0.090',
+                '--roll', '0.0', '--pitch', '0.0', '--yaw', '3.141592653589793',
+                '--frame-id', 'base_link', '--child-frame-id', 'dockcam_link',
+            ],
+        ),
+
+        # REP-103: camera body axes -> optical axes (z forward, x right, y down).
+        # Assumes an upright image and the optical center at dockcam_link's origin.
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='dockcam_link_to_optical_frame_tf',
+            arguments=[
+                '--x', '0.0', '--y', '0.0', '--z', '0.0',
+                '--roll', '-1.5707963267948966', '--pitch', '0.0',
+                '--yaw', '-1.5707963267948966',
+                '--frame-id', 'dockcam_link', '--child-frame-id', 'dockcam_optical_frame',
+            ],
+        ),
+
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
