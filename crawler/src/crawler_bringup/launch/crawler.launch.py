@@ -38,13 +38,13 @@ def generate_launch_description():
             parameters=[config],
         ),
 
-        # Rear-facing docking camera (camera_ros 0.5.0, system libcamera).
+        # Rear-facing docking camera (source-built libcamera and camera_ros).
         Node(
             package="camera_ros",
             executable="camera_node",
             name="crawler_dockcam",
             output="screen",
-            parameters=[{"frame_id": "dockcam_optical_frame"}],
+            parameters=[config],
         ),
 
         # Crawler Safety
