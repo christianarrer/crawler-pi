@@ -426,7 +426,7 @@ python3 -m colcon build --executor sequential --symlink-install
 source install/setup.bash
 ```
 
-`rosdep` resolves declared system dependencies. Skip the `camera_ros` key here because §13 installs the pinned source version separately; the ROS binary package must not replace it. `colcon` discovers and builds the ROS packages under `crawler/src`; sequential execution is gentler on the memory and power budget of a Raspberry Pi 4B. The `--symlink-install` setting helps with iterative development because Python code in the workspace can be symlinked instead of copied.
+`rosdep` resolves declared system dependencies. Skip the `camera_ros` key here because §13 builds both camera packages from source separately; the ROS binary package must not replace it. `colcon` discovers and builds the ROS packages under `crawler/src`; sequential execution is gentler on the memory and power budget of a Raspberry Pi 4B. The `--symlink-install` setting helps with iterative development because Python code in the workspace can be symlinked instead of copied.
 
 > The original `rosdep install --simulate` reported no additional packages. We still recommend running the real check as dependencies can change.
 
@@ -696,86 +696,115 @@ Do not mistake this basic successful test for verification of all cliff, overcur
 
 ## 13. Set up the rear docking camera
 
-The December 2026 camera bring-up used the Raspberry Pi Camera Module 3 Wide NoIR (`imx708_wide_noir`), Ubuntu's system libcamera 0.2.0 and upstream [camera_ros 0.5.0](https://github.com/christianrauch/camera_ros/tree/0.5.0). The newer source failed to compile against that libcamera version (`ControlList::MergePolicy` missing). The pinned camera node produced an image; the integrated launch and docking accuracy still require testing.
+The December 2026 camera bring-up uses the Raspberry Pi Camera Module 3 Wide NoIR (`imx708_wide_noir`). The original Ubuntu libcamera 0.2.0 and camera_ros 0.5.0 produced an initial image but camera_ros then aborted in `prepareIsp()` with the assertion `it != buffers_.end()`. The matching [upstream libcamera bugfix](https://patchwork.libcamera.org/patch/19446/) concerns an uninitialized embedded-buffer ID; this is a likely explanation, not a confirmed diagnosis of this particular crash. The standalone `cam` test nevertheless captured 100 frames at 30 fps. A newer source-built combination of the [Raspberry Pi libcamera fork](https://github.com/raspberrypi/libcamera) (0.8.0) and [camera_ros](https://github.com/christianrauch/camera_ros) (0.8.1) subsequently worked in the standalone ROS test on the Crawler. Integrated startup, the chosen stream parameters and docking accuracy still require validation.
 
-### 13.1 System libcamera and permissions
+### 13.1 Build dependencies and permissions
 
-Run as user `ros`. If upgrading an existing crawler, stop its service and timer before working on the camera. Do not mix the ROS binary libcamera with the known working Ubuntu system library. If previously installed, review the proposed removals before accepting:
+Run as user `ros`. If upgrading an existing crawler, stop the timer and service first, and stop any standalone camera process before starting another one:
+
+```bash
+sudo systemctl stop crawler-ros.timer
+sudo systemctl stop crawler-ros.service
+```
+
+On fresh installations where the systemd units do not yet exist, these stop commands are unnecessary. If the ROS binary camera or libcamera packages were installed previously, review the proposed removals before accepting:
 
 ```bash
 sudo apt remove ros-jazzy-camera-ros ros-jazzy-libcamera
 ```
 
-On a fresh system, install:
+The Ubuntu system libcamera packages may remain installed for diagnostics; the new camera workspace must take precedence at build and runtime. Install the build dependencies:
 
 ```bash
 sudo apt update
-sudo apt install libcamera-dev libcamera-tools
+sudo apt install \
+  git build-essential python3-colcon-meson \
+  meson ninja-build pkg-config \
+  libyaml-dev python3-yaml python3-ply python3-jinja2 \
+  libgnutls28-dev openssl libudev-dev libevent-dev
 sudo usermod -aG video ros
 ```
 
-Log out and back in after a group change. Test the camera as `ros`, without sudo:
+Log out and back in after a group change. If camera detection or permissions fail, inspect the CSI cable, firmware camera configuration, `/dev/media*`, `/dev/video*`, `/dev/dma_heap/*` and the required groups (for example `render` if applicable). Run the camera as `ros`, not root.
 
-```bash
-pkg-config --modversion libcamera
-cam -l
-```
+### 13.2 Build libcamera and camera_ros together
 
-The recorded working libcamera version was 0.2.0. If detection or permissions fail, inspect the CSI cable, firmware camera configuration, `/dev/media*`, `/dev/video*`, `/dev/dma_heap/*` permissions and required groups (for example `render` if applicable). Only continue when `cam -l` detects the camera without root. Do not replace the working library solely because a newer release exists.
-
-### 13.2 Build camera_ros 0.5.0 in a separate workspace
-
-Use a fresh shell with no other camera overlays or Python venv active:
+Use a fresh shell with no other camera overlays or Python venv active. Keep the existing directory `~/camera_ws` for reference or rollback, if present; the active camera workspace is `/home/ros/camera_ws_next`.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-mkdir -p ~/camera_ws/src
-cd ~/camera_ws
+mkdir -p ~/camera_ws_next/src
+cd ~/camera_ws_next/src
 
 # Clone only if the checkout does not exist yet.
-if [ ! -d src/camera_ros ]; then
-  git clone https://github.com/christianrauch/camera_ros.git src/camera_ros
+if [ ! -d libcamera ]; then
+  git clone https://github.com/raspberrypi/libcamera.git
+fi
+if [ ! -d camera_ros ]; then
+  git clone https://github.com/christianrauch/camera_ros.git
 fi
 
+cd ~/camera_ws_next
+git -C src/libcamera status --short
 git -C src/camera_ros status --short
-```
-
-Only if the status output is empty (no local changes), select the pinned tag and build:
-
-```bash
-git -C src/camera_ros fetch --tags
-git -C src/camera_ros switch --detach 0.5.0
+git -C src/libcamera rev-parse HEAD
+git -C src/camera_ros rev-parse HEAD
 
 rosdep install --from-paths src/camera_ros --ignore-src \
   --rosdistro jazzy --skip-keys=libcamera -r -y
 
-colcon --log-base log-camera-050 build \
-  --build-base build-camera-050 \
-  --install-base install-camera-050 \
-  --executor sequential \
-  --packages-select camera_ros
-
-source install-camera-050/local_setup.bash
-ros2 pkg prefix camera_ros
-ros2 run camera_ros camera_node --ros-args \
-  -r __node:=crawler_dockcam -p frame_id:=dockcam_optical_frame
+colcon list
 ```
 
-The package prefix must be under `/home/ros/camera_ws/install-camera-050`. The separate build/install/log directories avoid reusing generated state from a different version of camera_ros. The rosdep skip is intentional: libcamera comes from Ubuntu, not the ROS libcamera package.
+Both packages must be listed. The initial successful source build used the upstream main branches; record both actual commit hashes on the robot before updating either source tree. Exact tested commit hashes are not yet recorded in this guide. A fresh clone of main can change over time, so use the recorded revisions for reproducible rebuilds once available.
+
+```bash
+colcon build \
+  --executor sequential \
+  --event-handlers console_direct+ \
+  --meson-args \
+    -Dpipelines=rpi/vc4 \
+    -Dipas=rpi/vc4 \
+    -Dcam=enabled \
+    -Dpycamera=disabled \
+    -Dgstreamer=disabled \
+  --cmake-args \
+    -DBUILD_TESTING=OFF
+
+source install/local_setup.bash
+pkg-config --modversion libcamera
+ros2 pkg prefix camera_ros
+command -v cam
+cam -l
+cam -c 1 --capture=100
+```
+
+The package prefix must be under `/home/ros/camera_ws_next/install`; confirm that libcamera reports the source-built version, not Ubuntu's 0.2.0. The `cam` executable should resolve to the new workspace. The rosdep skip is intentional because libcamera is built from source together with camera_ros. The VC4 pipeline and IPA options target the Raspberry Pi 4; do not copy them unchanged to other hardware.
+
+Test the standalone node using the same initial stream settings as the Crawler configuration:
+
+```bash
+ros2 run camera_ros camera_node --ros-args \
+  -r __node:=crawler_dockcam \
+  --params-file ~/crawler-pi/crawler/src/crawler_bringup/config/crawler.yaml
+```
 
 In a second terminal with the same ROS domain and middleware, check the following:
 
 ```bash
 ros2 topic list | grep crawler_dockcam
 ros2 topic hz /crawler_dockcam/image_raw
+ros2 topic bw /crawler_dockcam/image_raw
 ros2 topic echo /crawler_dockcam/camera_info --once
 ```
 
-Inspect the image using an image viewer on a ROS desktop machine. Stop the standalone node with Ctrl+C before starting the complete Crawler launch; two camera processes must not acquire the same sensor concurrently.
+Inspect the image using an image viewer on a ROS desktop machine. Verify several minutes of continuous streaming, not just a single frame, and stop the standalone node with Ctrl+C before starting the complete Crawler launch; two camera processes must not acquire the same sensor concurrently.
 
 ### 13.3 Camera frames and calibration
 
-The launch file starts `camera_ros/camera_node` as `crawler_dockcam`, and publishes two static transforms:
+The launch file starts `camera_ros/camera_node` as `crawler_dockcam`, using the central [crawler.yaml](../src/crawler_bringup/config/crawler.yaml). The initial stream requests 960 × 540 (16:9), viewfinder mode, orientation 0° and 10 fps (`FrameDurationLimits: [100000, 100000]` in microseconds). These are provisional engineering settings, not measured optimum values. The format and sensor mode are automatic initially; inspect the actual negotiated resolution, crop and sensor mode in the camera startup log. If the camera does not expose FrameDurationLimits or rejects it, remove that setting and test again. Check bandwidth and any image cropping before calibration. Verify focus throughout the expected docking range; inspect the available autofocus and lens-position controls with `ros2 param list /crawler_dockcam`, and establish a reproducible focus setting before committing calibration. Do not blindly choose an untested lens position.
+
+The launch also publishes two static transforms:
 
 | Parent | Child | Translation (m) | Fixed-axis RPY (rad) |
 | --- | --- | --- | --- |
@@ -787,6 +816,18 @@ The mechanical camera frame points backward (180° yaw). The additional optical 
 **Important docking troubleshooting note:** The camera mount translation and angle are approximate CAD estimates, not measured extrinsics. If OpenNav/Nav2 docking or AprilTag poses are inaccurate, check the camera mount TF, actual lens center, image orientation and mounting angles early. In particular, `base_link` is already 36 mm above `base_footprint`; the given 90 mm Z offset is assumed relative to `base_link`, not ground level.
 
 For metric AprilTag poses, calibrate the camera intrinsics and lens distortion at the actual image resolution and sensor mode; seeing a raw image does not establish a valid calibration. Check that `camera_info` contains valid nonzero intrinsic parameters. Use the resulting calibration and rectification as required by the detector; do not assume the wide-angle lens is already rectified. Keep the resolution and orientation consistent with the calibration. The default `camera_info_url` loads calibration from the user's ROS camera-info directory; an explicit file URL can be configured later when the calibration is available.
+
+With the desired stream settings confirmed and the full Crawler launch running, calibrate from a ROS desktop/server (with a graphical display) in the same ROS domain. For a checkerboard of 9 × 7 squares with a measured square size of 25 mm (8 × 6 interior corners):
+
+```bash
+sudo apt install ros-jazzy-camera-calibration
+ros2 run camera_calibration cameracalibrator \
+  --size 8x6 --square 0.025 --ros-args \
+  -r image:=/crawler_dockcam/image_raw \
+  -r camera/set_camera_info:=/crawler_dockcam/set_camera_info
+```
+
+Adjust the size and square length to the actual target. Collect views throughout the image, at different distances and tilts. After CALIBRATE, SAVE creates a local backup; COMMIT sends the calibration to the camera node for persistent storage. Verify the YAML in `/home/ros/.ros/camera_info/` and that the camera info still contains nonzero intrinsics after restarting the service. Recalibrate if the resolution, sensor mode, orientation, or focus setup changes. Loading calibration does not rectify `image_raw`; use image_proc or a compatible detector pipeline if rectification is needed.
 
 After the full Crawler launch starts in §14:
 
@@ -810,7 +851,7 @@ crawler-odom-init -----+             ^
                            OnBootSec=30
 ```
 
-The service runs as user `ros`. Its launch script activates ROS 2, the venv, the built Crawler workspace and the pinned camera overlay, and waits for I²C and the lidar serial port.
+The service runs as user `ros`. Its launch script activates ROS 2, the venv, the built Crawler workspace and the source-built camera overlay, and waits for I²C and the lidar serial port.
 
 ### 14.1 Install script and unit
 
@@ -832,7 +873,7 @@ The installed `crawler-ros.sh` contains:
 source /opt/ros/jazzy/setup.bash
 source /home/ros/crawler-venv/bin/activate
 source /home/ros/crawler-pi/crawler/install/setup.bash
-source /home/ros/camera_ws/install-camera-050/local_setup.bash
+source /home/ros/camera_ws_next/install/local_setup.bash
 ```
 
 The camera overlay is mandatory for this launch; the script exits with a clear error if it has not been built. Complete §13 before starting the service.
@@ -977,7 +1018,8 @@ The recorded Ubuntu root filesystem was `ext4` on `/dev/mmcblk0p2`, with `Filesy
 | Motors do not move when sending only one target | Publish **both** left and right targets continuously; check current guard and cliff states. |
 | Motor unexpectedly stopped | Check command watchdog, current guard freshness, cliff states, and GPIO 5 enable level. |
 | Teleop cannot import Gradio | Check `~/crawler-venv`, console-script interpreter shebang, and rebuild from the active venv. |
-| Camera build fails with `ControlList::MergePolicy` missing | Use the pinned 0.5.0 version against the tested system libcamera, and skip the ROS libcamera dependency (§13). |
+| Camera build fails with `ControlList::MergePolicy` missing | Ensure both packages are built together in `camera_ws_next` and the source-built libcamera is selected, not Ubuntu 0.2.0 (§13). |
+| Camera node aborts in `prepareIsp()` after an image | Check the selected libcamera version and camera overlay; the Ubuntu 0.2.0 configuration produced this crash during bring-up (§13). |
 | Camera image works but AprilTag docking is inaccurate | Check the provisional `base_link` to `dockcam_link` transform, optical frame, image orientation, intrinsic calibration and distortion (§13.3). |
 | Service works manually but not after boot | Inspect `systemctl status crawler-ros.timer`, prerequisite services and `journalctl -u crawler-ros.service -b`. |
 | LEDs fail to blink fully at shutdown | Existing shutdown GPIO implementation is provisional; do not use it as a verified safe-power-off indicator. |
@@ -1006,7 +1048,7 @@ python3 -m colcon build --executor sequential --symlink-install
 source install/setup.bash
 ```
 
-If migrating from an installation without the docking camera, complete §13 before restarting the service. For changes under `crawler/system/`, separately re-deploy the relevant files to `/usr/local/bin/` and `/etc/systemd/system/` (as documented in §§11–15), and then:
+If migrating from an installation without the docking camera or from the old `camera_ws/install-camera-050` overlay, complete §13 before restarting the service. For changes under `crawler/system/`, separately re-deploy the relevant files to `/usr/local/bin/` and `/etc/systemd/system/` (as documented in §§11–15), and then:
 
 ```bash
 sudo systemctl daemon-reload
