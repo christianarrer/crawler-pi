@@ -12,6 +12,14 @@ source /opt/ros/jazzy/setup.bash
 source /home/ros/crawler-venv/bin/activate
 source /home/ros/crawler-pi/crawler/install/setup.bash
 
+# Load the pinned camera overlay last to select camera_ros 0.5.0.
+CAMERA_SETUP=/home/ros/camera_ws/install-camera-050/local_setup.bash
+if [ ! -r "$CAMERA_SETUP" ]; then
+  echo "ERROR: Camera workspace not built: $CAMERA_SETUP" >&2
+  exit 1
+fi
+source "$CAMERA_SETUP"
+
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-21}"
 
 echo "ROS_DOMAIN_ID=${ROS_DOMAIN_ID}"
