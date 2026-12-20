@@ -21,11 +21,12 @@
 - [10. USB and I²C hardware discovery](#10-usb-and-ic-hardware-discovery)
 - [11. TMAG5273 odometer address initialization](#11-tmag5273-odometer-address-initialization)
 - [12. Test sensors, safety, and motor control](#12-test-sensors-safety-and-motor-control)
-- [13. Install the ROS systemd service and boot timer](#13-install-the-ros-systemd-service-and-boot-timer)
-- [14. Headlight shutdown indicator](#14-headlight-shutdown-indicator)
-- [15. Reboot and final verification](#15-reboot-and-final-verification)
-- [16. Troubleshooting](#16-troubleshooting)
-- [17. Maintenance, limitations, and future work](#17-maintenance-limitations-and-future-work)
+- [13. Set up the rear docking camera](#13-set-up-the-rear-docking-camera)
+- [14. Install the ROS systemd service and boot timer](#14-install-the-ros-systemd-service-and-boot-timer)
+- [15. Headlight shutdown indicator](#15-headlight-shutdown-indicator)
+- [16. Reboot and final verification](#16-reboot-and-final-verification)
+- [17. Troubleshooting](#17-troubleshooting)
+- [18. Maintenance, limitations, and future work](#18-maintenance-limitations-and-future-work)
 
 ---
 
@@ -47,6 +48,7 @@ The Raspberry Pi is responsible for local sensors, motor control, odometry, safe
 | ICM-20948 | Inertial measurements (accelerometer/gyroscope) |
 | 2 × TMAG5273 | Magnetic track-odometry measurements |
 | LDS-01 lidar | Laser scans on `/scan` |
+| Raspberry Pi Camera Module 3 Wide NoIR | Rear-facing docking camera, image and camera calibration topics via `camera_ros` |
 | Raspberry Pi Pico / RP2040 | Four cliff-distance sensors, sent via USB serial |
 | `systemd` | Starts prerequisites, ROS 2 and shutdown indicator |
 
@@ -419,12 +421,12 @@ source ~/crawler-venv/bin/activate
 cd ~/crawler-pi/crawler
 
 rosdep update
-rosdep install --from-paths src --ignore-src -r -y
+rosdep install --from-paths src --ignore-src -r -y --skip-keys=camera_ros
 python3 -m colcon build --executor sequential --symlink-install
 source install/setup.bash
 ```
 
-`rosdep` resolves declared system dependencies. `colcon` discovers and builds the ROS packages under `crawler/src`; sequential execution is gentler on the memory and power budget of a Raspberry Pi 4B. The `--symlink-install` setting helps with iterative development because Python code in the workspace can be symlinked instead of copied.
+`rosdep` resolves declared system dependencies. Skip the `camera_ros` key here because §13 installs the pinned source version separately; the ROS binary package must not replace it. `colcon` discovers and builds the ROS packages under `crawler/src`; sequential execution is gentler on the memory and power budget of a Raspberry Pi 4B. The `--symlink-install` setting helps with iterative development because Python code in the workspace can be symlinked instead of copied.
 
 > The original `rosdep install --simulate` reported no additional packages. We still recommend running the real check as dependencies can change.
 
@@ -692,7 +694,110 @@ pigs r 5
 
 Do not mistake this basic successful test for verification of all cliff, overcurrent, collision or unattended-operation scenarios.
 
-## 13. Install the ROS systemd service and boot timer
+## 13. Set up the rear docking camera
+
+The December 2026 camera bring-up used the Raspberry Pi Camera Module 3 Wide NoIR (`imx708_wide_noir`), Ubuntu's system libcamera 0.2.0 and upstream [camera_ros 0.5.0](https://github.com/christianrauch/camera_ros/tree/0.5.0). The newer source failed to compile against that libcamera version (`ControlList::MergePolicy` missing). The pinned camera node produced an image; the integrated launch and docking accuracy still require testing.
+
+### 13.1 System libcamera and permissions
+
+Run as user `ros`. If upgrading an existing crawler, stop its service and timer before working on the camera. Do not mix the ROS binary libcamera with the known working Ubuntu system library. If previously installed, review the proposed removals before accepting:
+
+```bash
+sudo apt remove ros-jazzy-camera-ros ros-jazzy-libcamera
+```
+
+On a fresh system, install:
+
+```bash
+sudo apt update
+sudo apt install libcamera-dev libcamera-tools
+sudo usermod -aG video ros
+```
+
+Log out and back in after a group change. Test the camera as `ros`, without sudo:
+
+```bash
+pkg-config --modversion libcamera
+cam -l
+```
+
+The recorded working libcamera version was 0.2.0. If detection or permissions fail, inspect the CSI cable, firmware camera configuration, `/dev/media*`, `/dev/video*`, `/dev/dma_heap/*` permissions and required groups (for example `render` if applicable). Only continue when `cam -l` detects the camera without root. Do not replace the working library solely because a newer release exists.
+
+### 13.2 Build camera_ros 0.5.0 in a separate workspace
+
+Use a fresh shell with no other camera overlays or Python venv active:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+mkdir -p ~/camera_ws/src
+cd ~/camera_ws
+
+# Clone only if the checkout does not exist yet.
+if [ ! -d src/camera_ros ]; then
+  git clone https://github.com/christianrauch/camera_ros.git src/camera_ros
+fi
+
+git -C src/camera_ros status --short
+```
+
+Only if the status output is empty (no local changes), select the pinned tag and build:
+
+```bash
+git -C src/camera_ros fetch --tags
+git -C src/camera_ros switch --detach 0.5.0
+
+rosdep install --from-paths src/camera_ros --ignore-src \
+  --rosdistro jazzy --skip-keys=libcamera -r -y
+
+colcon --log-base log-camera-050 build \
+  --build-base build-camera-050 \
+  --install-base install-camera-050 \
+  --executor sequential \
+  --packages-select camera_ros
+
+source install-camera-050/local_setup.bash
+ros2 pkg prefix camera_ros
+ros2 run camera_ros camera_node --ros-args \
+  -r __node:=crawler_dockcam -p frame_id:=dockcam_optical_frame
+```
+
+The package prefix must be under `/home/ros/camera_ws/install-camera-050`. The separate build/install/log directories avoid reusing generated state from a different version of camera_ros. The rosdep skip is intentional: libcamera comes from Ubuntu, not the ROS libcamera package.
+
+In a second terminal with the same ROS domain and middleware, check the following:
+
+```bash
+ros2 topic list | grep crawler_dockcam
+ros2 topic hz /crawler_dockcam/image_raw
+ros2 topic echo /crawler_dockcam/camera_info --once
+```
+
+Inspect the image using an image viewer on a ROS desktop machine. Stop the standalone node with Ctrl+C before starting the complete Crawler launch; two camera processes must not acquire the same sensor concurrently.
+
+### 13.3 Camera frames and calibration
+
+The launch file starts `camera_ros/camera_node` as `crawler_dockcam`, and publishes two static transforms:
+
+| Parent | Child | Translation (m) | Fixed-axis RPY (rad) |
+| --- | --- | --- | --- |
+| `base_link` | `dockcam_link` | (-0.200, 0, +0.090) | (0, 0, π) |
+| `dockcam_link` | `dockcam_optical_frame` | (0, 0, 0) | (-π/2, 0, -π/2) |
+
+The mechanical camera frame points backward (180° yaw). The additional optical frame follows [REP-103](https://reps.openrobotics.org/rep-0103/): optical Z along the viewing direction, X to the image right and Y down. The camera node uses this optical frame as its `frame_id` for image and camera-info headers. Initially assume that the image is upright and the mechanical camera frame's origin is the lens optical center.
+
+**Important docking troubleshooting note:** The camera mount translation and angle are approximate CAD estimates, not measured extrinsics. If OpenNav/Nav2 docking or AprilTag poses are inaccurate, check the camera mount TF, actual lens center, image orientation and mounting angles early. In particular, `base_link` is already 36 mm above `base_footprint`; the given 90 mm Z offset is assumed relative to `base_link`, not ground level.
+
+For metric AprilTag poses, calibrate the camera intrinsics and lens distortion at the actual image resolution and sensor mode; seeing a raw image does not establish a valid calibration. Check that `camera_info` contains valid nonzero intrinsic parameters. Use the resulting calibration and rectification as required by the detector; do not assume the wide-angle lens is already rectified. Keep the resolution and orientation consistent with the calibration. The default `camera_info_url` loads calibration from the user's ROS camera-info directory; an explicit file URL can be configured later when the calibration is available.
+
+After the full Crawler launch starts in §14:
+
+```bash
+ros2 run tf2_ros tf2_echo base_link dockcam_optical_frame
+ros2 topic echo /crawler_dockcam/camera_info --once
+```
+
+The optical viewing direction (positive optical Z) should point toward negative X of `base_link`. Check the image orientation and frames in RViz and verify a stationary tag of known position before enabling any autonomous docking movement.
+
+## 14. Install the ROS systemd service and boot timer
 
 The verified startup chain is:
 
@@ -705,9 +810,9 @@ crawler-odom-init -----+             ^
                            OnBootSec=30
 ```
 
-The service runs as user `ros`. Its launch script activates ROS 2, the venv and the built Crawler workspace, and waits for I²C and the lidar serial port.
+The service runs as user `ros`. Its launch script activates ROS 2, the venv, the built Crawler workspace and the pinned camera overlay, and waits for I²C and the lidar serial port.
 
-### 13.1 Install script and unit
+### 14.1 Install script and unit
 
 ```bash
 sudo install -m 755 \
@@ -727,11 +832,14 @@ The installed `crawler-ros.sh` contains:
 source /opt/ros/jazzy/setup.bash
 source /home/ros/crawler-venv/bin/activate
 source /home/ros/crawler-pi/crawler/install/setup.bash
+source /home/ros/camera_ws/install-camera-050/local_setup.bash
 ```
+
+The camera overlay is mandatory for this launch; the script exits with a clear error if it has not been built. Complete §13 before starting the service.
 
 The unit sets `ROS_DOMAIN_ID=21` and `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`. It does **not** use the deprecated `ROS_LOCALHOST_ONLY` environment variable. For normal subnet discovery, default ROS 2 Jazzy behavior is sufficient; restrict discovery explicitly when deploying to different networks.
 
-### 13.2 Test the service manually before enabling autostart
+### 14.2 Test the service manually before enabling autostart
 
 Stop all individually launched ROS nodes and motor publishers first.
 
@@ -751,9 +859,9 @@ ros2 topic echo /crawler/cliff_sensors --once
 sudo vcgencmd get_throttled
 ```
 
-Confirm that the teleoperation browser interface actually works before proceeding. Do not enable automatic movement or unattended teleoperation merely because the service starts.
+Verify the camera topics and frame as in §13.3. Confirm that the teleoperation browser interface actually works before proceeding. Do not enable automatic movement or unattended teleoperation merely because the service starts.
 
-### 13.3 Install the 30-second boot timer
+### 14.3 Install the 30-second boot timer
 
 ```bash
 sudo install -m 644 \
@@ -779,11 +887,11 @@ The timer starts the service approximately **30 seconds after boot**, not 30 sec
 
 **Only the timer is enabled**, not the ROS service, to avoid two independent autostart mechanisms.
 
-## 14. Headlight shutdown indicator
+## 15. Headlight shutdown indicator
 
 The current Crawler wiring uses GPIO 6 for the headlights. The boot configuration sets this pin LOW to keep the lights off during startup. A systemd oneshot unit stays active until shutdown and then runs the headlight script via `ExecStop`.
 
-### 14.1 Install and enable
+### 15.1 Install and enable
 
 ```bash
 sudo install -m 755 \
@@ -802,15 +910,15 @@ command -v gpioset
 
 `active (exited)` is correct for this `Type=oneshot` unit with `RemainAfterExit=yes`.
 
-### 14.2 Known limitation
+### 15.2 Known limitation
 
 The shutdown script attempts five flashes and then drives GPIO 6 HIGH. **The flashes were not fully reliable in the October 2026 tests**, although the headlights lit near the end of shutdown.
 
 The final LED state is only an *informal visual indicator*. Because the script uses the old `gpioset` command pattern, the GPIO line's state after the program exits may not be guaranteed on every kernel/gpiod version. **Do not treat LEDs-on as proof that all SD-card writes are complete or that it is safe to cut power.** Wait until the Raspberry Pi has fully halted (and consider a future positive power-safe signal/controlled power-path circuit).
 
-## 15. Reboot and final verification
+## 16. Reboot and final verification
 
-### 15.1 Controlled reboot and auto-start test
+### 16.1 Controlled reboot and auto-start test
 
 After the services and timer are installed, reboot:
 
@@ -840,7 +948,7 @@ journalctl -u crawler-odom-init.service -b --no-pager
 journalctl -u pigpiod.service -b --no-pager
 ```
 
-### 15.2 SD card filesystem state
+### 16.2 SD card filesystem state
 
 ```bash
 lsblk -f
@@ -853,7 +961,7 @@ The recorded Ubuntu root filesystem was `ext4` on `/dev/mmcblk0p2`, with `Filesy
 
 **A reported clean filesystem is not a full offline `fsck`.** Never run a repairing `fsck` against the mounted root filesystem. For an offline integrity check, shut down the Pi and inspect the SD card from another Linux system or a suitable recovery environment.
 
-## 16. Troubleshooting
+## 17. Troubleshooting
 
 | Symptom | Check / solution |
 | --- | --- |
@@ -869,13 +977,15 @@ The recorded Ubuntu root filesystem was `ext4` on `/dev/mmcblk0p2`, with `Filesy
 | Motors do not move when sending only one target | Publish **both** left and right targets continuously; check current guard and cliff states. |
 | Motor unexpectedly stopped | Check command watchdog, current guard freshness, cliff states, and GPIO 5 enable level. |
 | Teleop cannot import Gradio | Check `~/crawler-venv`, console-script interpreter shebang, and rebuild from the active venv. |
+| Camera build fails with `ControlList::MergePolicy` missing | Use the pinned 0.5.0 version against the tested system libcamera, and skip the ROS libcamera dependency (§13). |
+| Camera image works but AprilTag docking is inaccurate | Check the provisional `base_link` to `dockcam_link` transform, optical frame, image orientation, intrinsic calibration and distortion (§13.3). |
 | Service works manually but not after boot | Inspect `systemctl status crawler-ros.timer`, prerequisite services and `journalctl -u crawler-ros.service -b`. |
 | LEDs fail to blink fully at shutdown | Existing shutdown GPIO implementation is provisional; do not use it as a verified safe-power-off indicator. |
 | `vcgencmd get_throttled` is nonzero | Investigate 5 V rail voltage, power conversion, battery state, cabling, and load transients. |
 
-## 17. Maintenance, limitations, and future work
+## 18. Maintenance, limitations, and future work
 
-### 17.1 Updating from GitHub
+### 18.1 Updating from GitHub
 
 A `git pull` updates the checked-out files but does **not** automatically replace installed systemd units or scripts.
 
@@ -896,7 +1006,7 @@ python3 -m colcon build --executor sequential --symlink-install
 source install/setup.bash
 ```
 
-For changes under `crawler/system/`, separately re-deploy the relevant files to `/usr/local/bin/` and `/etc/systemd/system/` (as documented in §§11–14), and then:
+If migrating from an installation without the docking camera, complete §13 before restarting the service. For changes under `crawler/system/`, separately re-deploy the relevant files to `/usr/local/bin/` and `/etc/systemd/system/` (as documented in §§11–15), and then:
 
 ```bash
 sudo systemctl daemon-reload
@@ -906,7 +1016,7 @@ sudo systemctl start crawler-ros.timer
 
 Review running nodes and logs. Starting the timer while the service is already active does not create a second service instance, but avoid parallel manually launched ROS nodes.
 
-### 17.2 Verified vs. not yet fully verified
+### 18.2 Verified vs. not yet fully verified
 
 **Verified in the clean installation:**
 
@@ -923,6 +1033,7 @@ Review running nodes and logs. Starting the timer while the service is already a
 - Repeat cold-boot, low-battery, heavy-load and supply-transient tests.
 - Validate actual cliff-edge response, overcurrent trip behavior and e-stop independently.
 - Calibrate IMU frame orientation, wheel/track odometry and motor response on the final chassis.
+- Calibrate docking camera intrinsics and distortion, measure/validate the provisional camera extrinsics, and verify integrated startup and AprilTag docking.
 - Replace provisional shutdown LED logic with a verified power-safe indication.
 - Consider persistent serial-device names, more robust service health checks and locked/pinned application dependencies.
 - Document Pico firmware flashing, the electrical hardware assembly and the **separate** ROS navigation server in dedicated guides.
