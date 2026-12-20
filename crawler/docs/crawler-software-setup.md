@@ -696,7 +696,7 @@ Do not mistake this basic successful test for verification of all cliff, overcur
 
 ## 13. Set up the rear docking camera
 
-The December 2026 camera bring-up uses the Raspberry Pi Camera Module 3 Wide NoIR (`imx708_wide_noir`). The original Ubuntu libcamera 0.2.0 and camera_ros 0.5.0 produced an initial image but camera_ros then aborted in `prepareIsp()` with the assertion `it != buffers_.end()`. The matching [upstream libcamera bugfix](https://patchwork.libcamera.org/patch/19446/) concerns an uninitialized embedded-buffer ID; this is a likely explanation, not a confirmed diagnosis of this particular crash. The standalone `cam` test nevertheless captured 100 frames at 30 fps. A newer source-built combination of the [Raspberry Pi libcamera fork](https://github.com/raspberrypi/libcamera) (0.8.0) and [camera_ros](https://github.com/christianrauch/camera_ros) (0.8.1) subsequently worked in the standalone ROS test on the Crawler. Integrated startup, the chosen stream parameters and docking accuracy still require validation.
+The December 2026 camera bring-up uses the Raspberry Pi Camera Module 3 Wide NoIR (`imx708_wide_noir`). The original Ubuntu libcamera 0.2.0 and camera_ros 0.5.0 produced an initial image but camera_ros then aborted in `prepareIsp()` with the assertion `it != buffers_.end()`. The matching [upstream libcamera bugfix](https://patchwork.libcamera.org/patch/19446/) concerns an uninitialized embedded-buffer ID; this is a likely explanation, not a confirmed diagnosis of this particular crash. The standalone `cam` test nevertheless captured 100 frames at 30 fps. A newer source-built combination of the [Raspberry Pi libcamera fork](https://github.com/raspberrypi/libcamera) (0.8.0) and [camera_ros](https://github.com/christianrauch/camera_ros) (0.8.1) subsequently worked in the standalone ROS test on the Crawler. Integrated startup subsequently reported the requested 960 × 540 XRGB8888/sRGB stream. Sustained frame rate, calibration and docking accuracy still require validation.
 
 ### 13.1 Build dependencies and permissions
 
@@ -747,6 +747,19 @@ fi
 cd ~/camera_ws_next
 git -C src/libcamera status --short
 git -C src/camera_ros status --short
+```
+
+Only if both status commands produce no output (clean source trees), check out the exact revisions confirmed on the Crawler on 20 December 2026:
+
+| Package | Tested Git commit |
+| --- | --- |
+| Raspberry Pi libcamera | `670581c2f85fed5b4596bc19275748a7b8316579` |
+| camera_ros | `9a48529d2fe86f08bd2e20729040599f06b79414` |
+
+```bash
+git -C src/libcamera switch --detach 670581c2f85fed5b4596bc19275748a7b8316579
+git -C src/camera_ros switch --detach 9a48529d2fe86f08bd2e20729040599f06b79414
+
 git -C src/libcamera rev-parse HEAD
 git -C src/camera_ros rev-parse HEAD
 
@@ -756,7 +769,7 @@ rosdep install --from-paths src/camera_ros --ignore-src \
 colcon list
 ```
 
-Both packages must be listed. The initial successful source build used the upstream main branches; record both actual commit hashes on the robot before updating either source tree. Exact tested commit hashes are not yet recorded in this guide. A fresh clone of main can change over time, so use the recorded revisions for reproducible rebuilds once available.
+Both packages must be listed. The initial successful source build used the upstream main branches at the revisions above. The detached checkouts make subsequent builds independent of moving main branches; do not silently substitute newer revisions if a checkout fails.
 
 ```bash
 colcon build \
